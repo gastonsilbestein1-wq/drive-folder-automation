@@ -1,0 +1,499 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Drive Folder Automation v2.0 - Sistema serverless para automatización de carpetas de Google Drive con webhooks en tiempo real'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Configuración de Google Drive"
+        Parameters:
+          - GoogleDriveFolderId
+          - GoogleTemplatesFolderId
+    ParameterLabels:
+      GoogleDriveFolderId:
+        default: "ID de Carpeta Monitoreada"
+      GoogleTemplatesFolderId:
+        default: "ID de Carpeta de Templates"
+
+Parameters:
+  GoogleDriveFolderId:
+    Type: String
+    Default: '1hCAt1Pzzy993vAohNx3I_vjahfPaghLX'
+    Description: 'ID de la carpeta de Google Drive a monitorear para nuevas carpetas'
+    MinLength: 10
+    
+  GoogleTemplatesFolderId:
+    Type: String
+    Default: '1uARvJbE8yE9UsManK8NAKY8FvGzYz_fg'
+    Description: 'ID de la carpeta de Google Drive que contiene los archivos template'
+    MinLength: 10
+
+Resources:
+  # AWS Secrets Manager para credenciales de Google Service Account
+  GoogleServiceAccountSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}-google-service-account'
+      Description: 'Credenciales de Google Service Account para acceso a Drive API'
+      SecretString: !Sub |
+        {
+          "type": "service_account",
+          "project_id": "your-google-project-id",
+          "private_key_id": "your-private-key-id",
+          "private_key": "-----BEGIN PRIVATE KEY-----\nYOUR_PRIVATE_KEY_HERE\n-----END PRIVATE KEY-----\n",
+          "client_email": "your-service-account@your-project.iam.gserviceaccount.com",
+          "client_id": "your-client-id",
+          "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+          "token_uri": "https://oauth2.googleapis.com/token",
+          "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+          "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/your-service-account%40your-project.iam.gserviceaccount.com"
+        }
+
+  # S3 Bucket para almacenar templates
+  TemplatesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      Tags:
+        - Key: Component
+          Value: Storage
+        - Key: Environment
+          Value: Production
+
+  # SNS Topic para eventos de drive (FIFO para deduplicación)
+  DriveEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-drive-events.fifo'
+      DisplayName: 'Drive Events Topic'
+      FifoTopic: true
+      ContentBasedDeduplication: false
+
+  # Dead Letter Queue
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-dlq.fifo'
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      VisibilityTimeout: 900
+      MessageRetentionPeriod: 1209600  # 14 días
+
+  # SQS Queue para eventos de creación de carpetas
+  FolderCreationQueue:
+    Type: AWS::SQS::Queue
+    DependsOn: DeadLetterQueue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-folder-creation.fifo'
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      VisibilityTimeout: 900
+      MessageRetentionPeriod: 1209600  # 14 días
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # SQS Policy para permitir que SNS envíe mensajes
+  SQSPolicy:
+    Type: AWS::SQS::QueuePolicy
+    DependsOn: 
+      - FolderCreationQueue
+      - DriveEventsTopic
+    Properties:
+      Queues:
+        - !Ref FolderCreationQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt FolderCreationQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref DriveEventsTopic
+
+  # SNS Subscription a SQS
+  SNSToSQSSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: SQSPolicy
+    Properties:
+      Protocol: sqs
+      TopicArn: !Ref DriveEventsTopic
+      Endpoint: !GetAtt FolderCreationQueue.Arn
+
+  # IAM Role para funciones Lambda
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DriveAutomationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref DriveEventsTopic
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: 
+                  - !GetAtt FolderCreationQueue.Arn
+                  - !GetAtt DeadLetterQueue.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource: 
+                  - !Sub '${TemplatesBucket}/*'
+                  - !GetAtt TemplatesBucket.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref GoogleServiceAccountSecret
+
+  # Lambda Function: WatchDrive
+  WatchDriveLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaExecutionRole
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-watch-drive'
+      Runtime: python3.11
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      ReservedConcurrencyLimit: 10
+      DeadLetterConfig:
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': json.dumps('WatchDrive Lambda placeholder')}
+      Environment:
+        Variables:
+          GOOGLE_DRIVE_FOLDER_ID: !Ref GoogleDriveFolderId
+          GOOGLE_TEMPLATES_FOLDER_ID: !Ref GoogleTemplatesFolderId
+          SNS_TOPIC_ARN: !Ref DriveEventsTopic
+          S3_BUCKET_NAME: !Ref TemplatesBucket
+          GOOGLE_SERVICE_ACCOUNT_SECRET: !Ref GoogleServiceAccountSecret
+      Tags:
+        - Key: Component
+          Value: WatchDrive
+        - Key: Environment
+          Value: Production
+
+  # Lambda Function: CreateFilesInFolder
+  CreateFilesInFolderLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaExecutionRole
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-create-files-in-folder'
+      Runtime: python3.11
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      ReservedConcurrencyLimit: 5
+      DeadLetterConfig:
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': json.dumps('CreateFiles Lambda placeholder')}
+      Environment:
+        Variables:
+          GOOGLE_DRIVE_FOLDER_ID: !Ref GoogleDriveFolderId
+          GOOGLE_TEMPLATES_FOLDER_ID: !Ref GoogleTemplatesFolderId
+          SNS_TOPIC_ARN: !Ref DriveEventsTopic
+          S3_BUCKET_NAME: !Ref TemplatesBucket
+          GOOGLE_SERVICE_ACCOUNT_SECRET: !Ref GoogleServiceAccountSecret
+      Tags:
+        - Key: Component
+          Value: CreateFiles
+        - Key: Environment
+          Value: Production
+
+  # Lambda Function: SyncSamplesToS3
+  SyncSamplesToS3Lambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaExecutionRole
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-sync-samples-to-s3'
+      Runtime: python3.11
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      ReservedConcurrencyLimit: 3
+      DeadLetterConfig:
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': json.dumps('SyncSamples Lambda placeholder')}
+      Environment:
+        Variables:
+          GOOGLE_DRIVE_FOLDER_ID: !Ref GoogleDriveFolderId
+          GOOGLE_TEMPLATES_FOLDER_ID: !Ref GoogleTemplatesFolderId
+          SNS_TOPIC_ARN: !Ref DriveEventsTopic
+          S3_BUCKET_NAME: !Ref TemplatesBucket
+          GOOGLE_SERVICE_ACCOUNT_SECRET: !Ref GoogleServiceAccountSecret
+      Tags:
+        - Key: Component
+          Value: SyncSamples
+        - Key: Environment
+          Value: Production
+
+  # Event Source Mapping para SQS a Lambda
+  CreateFilesEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    DependsOn:
+      - CreateFilesInFolderLambda
+      - SNSToSQSSubscription
+    Properties:
+      EventSourceArn: !GetAtt FolderCreationQueue.Arn
+      FunctionName: !GetAtt CreateFilesInFolderLambda.Arn
+      BatchSize: 1
+      MaximumBatchingWindowInSeconds: 0
+      ScalingConfig:
+        MaximumConcurrency: 2
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  # API Gateway para webhooks
+  WebhookAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${AWS::StackName}-webhook-api'
+      Description: 'API Gateway para webhooks de Google Drive v2.0'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: 'execute-api:Invoke'
+            Resource: '*'
+            Condition:
+              IpAddress:
+                aws:SourceIp:
+                  - '74.125.0.0/16'  # Rangos IP de Google
+                  - '173.194.0.0/16'
+                  - '216.58.192.0/19'
+      Tags:
+        - Key: Component
+          Value: API
+        - Key: Environment
+          Value: Production
+
+  # Recursos para endpoints de webhook
+  WatchDriveResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref WebhookAPI
+      ParentId: !GetAtt WebhookAPI.RootResourceId
+      PathPart: 'watch-drive'
+
+  SyncSamplesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref WebhookAPI
+      ParentId: !GetAtt WebhookAPI.RootResourceId
+      PathPart: 'sync-samples'
+
+  # Métodos POST para webhooks
+  WatchDriveMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref WebhookAPI
+      ResourceId: !Ref WatchDriveResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WatchDriveLambda.Arn}/invocations'
+
+  SyncSamplesMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref WebhookAPI
+      ResourceId: !Ref SyncSamplesResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SyncSamplesToS3Lambda.Arn}/invocations'
+
+  # Permisos de Lambda para API Gateway
+  WatchDriveLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WatchDriveLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebhookAPI}/*/*'
+
+  SyncSamplesToS3LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SyncSamplesToS3Lambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebhookAPI}/*/*'
+
+  # Despliegue de API Gateway
+  WebhookAPIDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - WatchDriveMethod
+      - SyncSamplesMethod
+      - WatchDriveLambdaPermission
+      - SyncSamplesToS3LambdaPermission
+    Properties:
+      RestApiId: !Ref WebhookAPI
+      StageName: 'prod'
+
+  # Distribución CloudFront para SSL
+  WebhookCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: WebhookAPIDeployment
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: 'Distribución CloudFront para webhooks de Google Drive'
+        DefaultCacheBehavior:
+          TargetOriginId: !Sub '${AWS::StackName}-api-gateway'
+          ViewerProtocolPolicy: 'redirect-to-https'
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: false
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad'  # CachingDisabled
+          OriginRequestPolicyId: 'b689b0a8-53d0-40ab-baf2-68738e2966ac'  # AllViewerExceptHostHeader
+        Origins:
+          - Id: !Sub '${AWS::StackName}-api-gateway'
+            DomainName: !Sub '${WebhookAPI}.execute-api.${AWS::Region}.amazonaws.com'
+            OriginPath: '/prod'
+            CustomOriginConfig:
+              HTTPPort: 443
+              HTTPSPort: 443
+              OriginProtocolPolicy: 'https-only'
+              OriginSSLProtocols:
+                - TLSv1.2
+        PriceClass: 'PriceClass_100'
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        HttpVersion: 'http2'
+
+Outputs:
+  TemplatesBucketName:
+    Description: 'Nombre del bucket S3 para templates'
+    Value: !Ref TemplatesBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-templates-bucket'
+
+  DriveEventsTopicArn:
+    Description: 'ARN del SNS Topic para eventos de drive'
+    Value: !Ref DriveEventsTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-sns-topic'
+
+  WatchDriveLambdaArn:
+    Description: 'ARN de la función Lambda WatchDrive'
+    Value: !GetAtt WatchDriveLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-watch-drive-lambda'
+
+  CreateFilesInFolderLambdaArn:
+    Description: 'ARN de la función Lambda CreateFilesInFolder'
+    Value: !GetAtt CreateFilesInFolderLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-create-files-lambda'
+
+  SyncSamplesToS3LambdaArn:
+    Description: 'ARN de la función Lambda SyncSamplesToS3'
+    Value: !GetAtt SyncSamplesToS3Lambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-sync-samples-lambda'
+
+  WebhookAPIUrl:
+    Description: 'URL de API Gateway para webhooks'
+    Value: !Sub 'https://${WebhookAPI}.execute-api.${AWS::Region}.amazonaws.com/prod'
+    Export:
+      Name: !Sub '${AWS::StackName}-webhook-api-url'
+
+  CloudFrontDomainName:
+    Description: 'Nombre de dominio CloudFront para webhooks'
+    Value: !GetAtt WebhookCloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-cloudfront-domain'
+
+  CloudFrontWebhookUrl:
+    Description: 'URL CloudFront para webhooks'
+    Value: !Sub 'https://${WebhookCloudFrontDistribution.DomainName}/prod'
+    Export:
+      Name: !Sub '${AWS::StackName}-cloudfront-webhook-url'
+
+  WatchDriveWebhookUrl:
+    Description: 'URL de webhook para monitoreo de carpetas de Google Drive'
+    Value: !Sub 'https://${WebhookCloudFrontDistribution.DomainName}/prod/watch-drive'
+    Export:
+      Name: !Sub '${AWS::StackName}-watch-drive-webhook'
+
+  SyncSamplesWebhookUrl:
+    Description: 'URL de webhook para sincronización de templates de Google Drive'
+    Value: !Sub 'https://${WebhookCloudFrontDistribution.DomainName}/prod/sync-samples'
+    Export:
+      Name: !Sub '${AWS::StackName}-sync-samples-webhook'
